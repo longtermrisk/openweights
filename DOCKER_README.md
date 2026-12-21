@@ -4,12 +4,13 @@ OpenWeights now uses three images:
 
 - `nielsrolf/ow-unsloth:$VERSION` for Unsloth-based fine-tuning jobs
 - `nielsrolf/ow-vllm:$VERSION` for vLLM inference and the transformers/TRL weighted-SFT path
-- `nielsrolf/ow-cluster:$VERSION` for the cluster manager and dashboard backend
+- `$CLUSTER_IMAGE` for the cluster manager and dashboard backend
 
 ## Version
 
 ```sh
 VERSION=$(python -c "from openweights.images import IMAGE_VERSION; print(IMAGE_VERSION)")
+CLUSTER_IMAGE=$(python -c "from openweights.images import OW_CLUSTER_IMAGE; print(OW_CLUSTER_IMAGE)")
 ```
 
 ## 1. Unsloth Worker Image
@@ -57,7 +58,7 @@ Then build and push the cluster image:
 docker buildx build \
   --platform linux/amd64 \
   -f Dockerfile.cluster \
-  -t nielsrolf/ow-cluster:$VERSION \
+  -t $CLUSTER_IMAGE \
   --push .
 ```
 
@@ -66,7 +67,7 @@ docker buildx build \
 ```sh
 docker run --rm --env-file .env -ti nielsrolf/ow-unsloth:$VERSION /bin/bash
 docker run --rm --env-file .env -ti nielsrolf/ow-vllm:$VERSION /bin/bash
-docker run --rm --env-file .env -ti nielsrolf/ow-cluster:$VERSION /bin/bash
+docker run --rm --env-file .env -ti $CLUSTER_IMAGE /bin/bash
 ```
 
 ## File sync (unison)

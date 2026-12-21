@@ -912,11 +912,11 @@ class OrganizationManager:
                                         name=f"{self._ow.org_name}-{time.time()}-ow-1day",
                                         runpod_client=runpod,
                                     )
-                                    if pod.get("costPerHr") is None:
+                                    if pod.get("cost") is None:
                                         try:
                                             details = runpod.get_pod(pod["id"])
-                                            pod["costPerHr"] = (details or {}).get(
-                                                "costPerHr"
+                                            pod["cost"] = (details or {}).get(
+                                                "cost"
                                             )
                                         except Exception as price_error:
                                             logger.warning(

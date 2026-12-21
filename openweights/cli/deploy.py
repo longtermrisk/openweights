@@ -4,9 +4,9 @@ import os
 import sys
 from pathlib import Path
 
-import runpod
+from runpod.api.rest import run_rest_request
+from runpod.error import RunPodError
 
-from openweights.cluster import start_runpod
 from openweights.images import OW_CLUSTER_IMAGE
 
 
@@ -158,19 +158,11 @@ def handle_deploy(args) -> int:
         pod_env["OW_CLUSTER_FLAGS"] = "--super"
 
     # Prepare RunPod API request
-    API = "https://rest.runpod.io/v1/pods"
-    headers = {
-        "Authorization": f"Bearer {runpod_api_key}",
-        "Content-Type": "application/json",
-    }
-
     payload = {
-        "computeType": "CPU",
         "name": args.name or "ow-cluster",
-        "imageName": args.image,
-        "vcpuCount": 4,
-        "cpuFlavorIds": ["cpu3c"],
-        "containerDiskInGb": 20,
+        "image": args.image,
+        "cpu": {"id": "cpu3c", "vcpuCount": 4},
+        "disk": 20,
         "ports": ["8124/http"],
         "env": pod_env,
     }
@@ -182,17 +174,14 @@ def handle_deploy(args) -> int:
         print("[ow] Running in supervisor mode")
 
     try:
-        r = requests.post(API, json=payload, headers=headers)
-        r.raise_for_status()
-        result = r.json()
-
-        pod_id = result.get("id")
+        result = run_rest_request(
+            "POST", "/v2/pods", api_key=runpod_api_key, json=payload
+        )
+        pod_id = result["id"]
         print(f"[ow] Successfully deployed pod: {pod_id}")
         print(f"[ow] Pod name: {payload['name']}")
         print(f"[ow] Dashboard (if running): https://{pod_id}-8124.proxy.runpod.net")
         return 0
-    except requests.exceptions.RequestException as e:
+    except (RunPodError, requests.exceptions.RequestException) as e:
         print(f"[ow] Error deploying pod: {e}", file=sys.stderr)
-        if hasattr(e, "response") and e.response is not None:
-            print(f"[ow] Response: {e.response.text}", file=sys.stderr)
         return 1

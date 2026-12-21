@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openweights"
-version = "0.22.1"
+version = "0.22.2"
 description = "An openai-like sdk for finetuning and batch inference"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,7 +14,7 @@ dependencies = [
     "python-dotenv",
     "httpx>=0.24.0",
     "fire",
-    "runpod",
+    "runpod==2.5.0",
     "PyJWT",
     "fastapi",
     "uvicorn",
