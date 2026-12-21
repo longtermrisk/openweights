@@ -47,7 +47,7 @@ IMAGES = {
 }
 
 GPUs = {
-    # References found at https://rest.runpod.io/v1/docs#v-0-106
+    # References found at https://docs.runpod.io/api-reference-v2/catalog/list-gpu-types
     # GPUs for compute-intensive tasks (e.g. LoRAfinetuning)
     "6000Ada": "NVIDIA RTX 6000 Ada Generation",  # Not available with cuda 12.8
     "4000Ada": "NVIDIA RTX 4000 Ada Generation",
@@ -86,7 +86,7 @@ GPUs = {
 
 
 VERIFIED_GPUs = {
-    # References found at https://rest.runpod.io/v1/docs#v-0-106
+    # References found at https://docs.runpod.io/api-reference-v2/catalog/list-gpu-types
     # GPUs for compute-intensive tasks (e.g. LoRAfinetuning)
     "6000Ada": "NVIDIA RTX 6000 Ada Generation",
     # "4000Ada": "NVIDIA RTX 4000 Ada Generation",  # untested (no RunPod stock)
@@ -235,13 +235,7 @@ SPENDING_LIMIT_ERROR_PATTERNS = [
     "exceeded your",
 ]
 RUNPOD_CLOUD_TYPE = os.getenv("OW_RUNPOD_CLOUD_TYPE", "ALL").upper()
-RUNPOD_SUPPORT_PUBLIC_IP = (
-    os.getenv("OW_RUNPOD_SUPPORT_PUBLIC_IP", "true").lower() == "true"
-)
-RUNPOD_MIN_DOWNLOAD = os.getenv("OW_RUNPOD_MIN_DOWNLOAD")
-RUNPOD_MIN_UPLOAD = os.getenv("OW_RUNPOD_MIN_UPLOAD")
 RUNPOD_DATA_CENTER_ID = os.getenv("OW_RUNPOD_DATA_CENTER_ID")
-RUNPOD_COUNTRY_CODE = os.getenv("OW_RUNPOD_COUNTRY_CODE")
 
 
 # Check that GPU name mapping is unique in both directions
@@ -437,7 +431,7 @@ class RunpodHardwareRegistry:
                     for gpu in runpod_gpus:
                         if gpu["id"] != gpu_full:
                             continue
-                        memory_gb = int(gpu["memoryInGb"]) - 5
+                        memory_gb = int(gpu["memory"]) - 5
                         discovered_config.setdefault(memory_gb, []).append(
                             f"1x {gpu_short}"
                         )
@@ -593,22 +587,22 @@ def wait_for_pod(pod, runpod_client):
     return pod
 
 
-@lru_cache
-@backoff.on_exception(
-    backoff.constant,
-    TypeError,
-    interval=1,
-    max_time=600,
-    max_tries=600,
-    logger=None,
+@backoff.on_predicate(
+    backoff.constant, interval=1, max_time=600, jitter=None, logger=None
 )
-def get_ip_and_port(pod_id, runpod_client):
+def _wait_for_ssh(pod_id, runpod_client):
     pod = runpod_client.get_pod(pod_id)
-    for ip_and_port in pod["runtime"]["ports"]:
-        if ip_and_port["privatePort"] == 22:
-            ip = ip_and_port["ip"]
-            port = ip_and_port["publicPort"]
-            return ip, port
+    if not pod or pod["status"] != "RUNNING":
+        return None
+    return pod["ssh"]["direct"]
+
+
+@lru_cache
+def get_ip_and_port(pod_id, runpod_client):
+    endpoint = _wait_for_ssh(pod_id, runpod_client)
+    if not endpoint:
+        raise TimeoutError(f"No direct SSH port available for RunPod pod {pod_id}")
+    return endpoint["host"], endpoint["port"]
 
 
 def create_ssh_client(pod, runpod_client=None):
@@ -754,16 +748,12 @@ def _start_worker(
         image,
         gpu,
         cloud_type=RUNPOD_CLOUD_TYPE,
-        support_public_ip=RUNPOD_SUPPORT_PUBLIC_IP,
         container_disk_in_gb=container_disk_in_gb,
         volume_in_gb=volume_in_gb,
         volume_mount_path="/workspace",
         gpu_count=count,
         allowed_cuda_versions=allowed_cuda_versions_for(image, gpu),
         data_center_id=RUNPOD_DATA_CENTER_ID,
-        country_code=RUNPOD_COUNTRY_CODE,
-        min_download=int(RUNPOD_MIN_DOWNLOAD) if RUNPOD_MIN_DOWNLOAD else None,
-        min_upload=int(RUNPOD_MIN_UPLOAD) if RUNPOD_MIN_UPLOAD else None,
         ports="8000/http,10101/http,22/tcp",
         start_ssh=True,
         env=env,
@@ -791,6 +781,17 @@ def start_worker(
     runpod_client=None,
     public_key=None,
 ):
+    # Never silently drop an operator's placement or bandwidth constraints.
+    for setting in (
+        "OW_RUNPOD_COUNTRY_CODE",
+        "OW_RUNPOD_MIN_UPLOAD",
+        "OW_RUNPOD_MIN_DOWNLOAD",
+    ):
+        if os.getenv(setting):
+            raise ValueError(
+                f"RunPod API v2 cannot enforce {setting}. Remove it before launching "
+                "workers. Use OW_RUNPOD_DATA_CENTER_ID for placement."
+            )
     pending_workers = []
     if dev_mode:
         # Forward the usual credentials from the caller's shell, then let anything the

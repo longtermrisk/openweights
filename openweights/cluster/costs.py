@@ -6,7 +6,7 @@ from openweights.cluster.start_runpod import GPU_COST_PER_HOUR
 
 
 def worker_cost_fields(pod, gpu, count, started_at):
-    rate = pod.get("costPerHr")
+    rate = pod.get("cost")
     source = "runpod"
     try:
         rate = Decimal(str(rate))

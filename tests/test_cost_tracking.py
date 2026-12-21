@@ -26,7 +26,7 @@ KEY = "00000000-0000-0000-0000-000000000004"
 
 
 def test_provider_rate_is_per_pod_not_per_gpu():
-    assert worker_cost_fields({"id": "p", "costPerHr": "4.25"}, "A100", 4, "start") == {
+    assert worker_cost_fields({"id": "p", "cost": "4.25"}, "A100", 4, "start") == {
         "pod_id": "p",
         "hourly_cost_usd": "4.25",
         "cost_rate_source": "runpod",
@@ -36,7 +36,7 @@ def test_provider_rate_is_per_pod_not_per_gpu():
 
 @pytest.mark.parametrize("rate", [None, "NaN", "Infinity", -1, "invalid"])
 def test_invalid_rate_uses_hardware_estimate(rate):
-    fields = worker_cost_fields({"id": "p", "costPerHr": rate}, "A100", 2, "start")
+    fields = worker_cost_fields({"id": "p", "cost": rate}, "A100", 2, "start")
     assert fields["hourly_cost_usd"] == "2.78"
     assert fields["cost_rate_source"] == "hardware_estimate"
 

@@ -32,9 +32,9 @@ def test_refresh_populates_hardware_config_from_runpod_inventory():
     registry = RunpodHardwareRegistry(now_fn=fake_time.now)
     client = FakeRunpodClient(
         [
-            {"id": "NVIDIA L40", "memoryInGb": 48},
-            {"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80},
-            {"id": "NVIDIA GeForce RTX 4090", "memoryInGb": 24},
+            {"id": "NVIDIA L40", "memory": 48},
+            {"id": "NVIDIA A100 80GB PCIe", "memory": 80},
+            {"id": "NVIDIA GeForce RTX 4090", "memory": 24},
         ]
     )
 
@@ -54,10 +54,10 @@ def test_candidates_within_same_vram_tier_sorted_cheapest_first():
     # Alphabetical would give [H100N, H100S]; cost-sorted should give [H100S, H100N].
     client = FakeRunpodClient(
         [
-            {"id": "NVIDIA H100 NVL", "memoryInGb": 80},  # H100N — $3.07
-            {"id": "NVIDIA H100 80GB HBM3", "memoryInGb": 80},  # H100S — $2.69
-            {"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80},  # A100  — $1.39
-            {"id": "NVIDIA A100-SXM4-80GB", "memoryInGb": 80},  # A100S — $1.49
+            {"id": "NVIDIA H100 NVL", "memory": 80},  # H100N — $3.07
+            {"id": "NVIDIA H100 80GB HBM3", "memory": 80},  # H100S — $2.69
+            {"id": "NVIDIA A100 80GB PCIe", "memory": 80},  # A100  — $1.39
+            {"id": "NVIDIA A100-SXM4-80GB", "memory": 80},  # A100S — $1.49
         ]
     )
 
@@ -74,7 +74,7 @@ def test_registry_cools_down_gpu_after_repeated_failures_and_readds_after_expiry
         cooldown_ladder_seconds=(10,),
         now_fn=fake_time.now,
     )
-    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80}])
+    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memory": 80}])
 
     registry.refresh(client, force=True)
     assert registry.get_candidate_hardware(24) == ["1x A100"]
@@ -98,8 +98,8 @@ def test_allowed_hardware_respects_cooldowns_without_mutating_job_preferences():
     )
     client = FakeRunpodClient(
         [
-            {"id": "NVIDIA L40", "memoryInGb": 48},
-            {"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80},
+            {"id": "NVIDIA L40", "memory": 48},
+            {"id": "NVIDIA A100 80GB PCIe", "memory": 80},
         ]
     )
     allowed_hardware = ["1x L40", "1x A100"]
@@ -140,7 +140,7 @@ def test_spending_limit_error_triggers_global_pause_not_hardware_cooldown():
         spending_limit_pause_seconds=300,
         now_fn=fake_time.now,
     )
-    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80}])
+    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memory": 80}])
     registry.refresh(client, force=True)
 
     # A spending-limit error should NOT trigger a hardware cooldown
@@ -168,7 +168,7 @@ def test_spending_limit_does_not_count_toward_failure_threshold():
         spending_limit_pause_seconds=60,
         now_fn=fake_time.now,
     )
-    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80}])
+    client = FakeRunpodClient([{"id": "NVIDIA A100 80GB PCIe", "memory": 80}])
     registry.refresh(client, force=True)
 
     # Fire 5 spending-limit errors; none should trigger cooldown.

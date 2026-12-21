@@ -17,6 +17,8 @@ import os
 import time
 from typing import Callable, Optional
 
+from runpod.api.rest import run_rest_request
+
 from openweights.cluster.start_runpod import GPU_COST_PER_HOUR, parse_hardware_config
 
 logger = logging.getLogger(__name__)
@@ -58,8 +60,6 @@ OUT_OF_CREDITS_ERROR_PATTERNS = [
     "out of funds",
 ]
 
-BALANCE_QUERY = "query { myself { clientBalance } }"
-
 
 def is_out_of_credits_error(error: Exception | str) -> bool:
     """Check whether an error message says the RunPod balance is too low."""
@@ -67,12 +67,19 @@ def is_out_of_credits_error(error: Exception | str) -> bool:
     return any(pattern in msg for pattern in OUT_OF_CREDITS_ERROR_PATTERNS)
 
 
-def fetch_runpod_balance(runpod_client) -> float:
-    """Return the balance (USD) of the account the client's API key belongs to."""
-    from runpod.api.graphql import run_graphql_query
-
-    response = run_graphql_query(BALANCE_QUERY, api_key=runpod_client.api_key)
-    return float(response["data"]["myself"]["clientBalance"])
+def fetch_runpod_balance(runpod_client) -> Optional[float]:
+    """Prepaid USD remaining, or None for invoiced accounts without a credit gate."""
+    response = run_rest_request(
+        "GET",
+        "/v2/billing/balance",
+        api_key=runpod_client.api_key,
+        timeout=5,
+        max_retries=0,
+        max_rate_limit_wait=0,
+    )
+    if response["billingMode"] == "POSTPAID":
+        return None
+    return float(response["balanceAmount"])
 
 
 def hourly_cost_usd(hardware_type: str) -> float:
@@ -98,7 +105,7 @@ class RunpodCreditMonitor:
 
     def __init__(
         self,
-        fetch_balance: Callable[[], float],
+        fetch_balance: Callable[[], Optional[float]],
         min_balance_usd: float = MIN_BALANCE_USD,
         check_interval_seconds: int = BALANCE_CHECK_INTERVAL_SECONDS,
         paused_check_interval_seconds: int = PAUSED_BALANCE_CHECK_INTERVAL_SECONDS,
@@ -137,7 +144,7 @@ class RunpodCreditMonitor:
             return self.balance
         self._last_check_at = now
         try:
-            self.balance = float(self.fetch_balance())
+            self.balance = self.fetch_balance()
             self._balance_unreadable_logged = False
         except Exception as e:
             # A stale balance would be worse than none: it could keep the pause

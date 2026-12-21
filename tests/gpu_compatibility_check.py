@@ -260,7 +260,6 @@ def create_test_pod(
         image,
         gpu_runpod_id,
         cloud_type="ALL",
-        support_public_ip=True,
         container_disk_in_gb=100,  # Minimal disk — we don't save anything
         volume_in_gb=0,
         volume_mount_path="/workspace",

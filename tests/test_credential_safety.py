@@ -607,7 +607,7 @@ def scaling_manager(monkeypatch, create_worker_token):
 
     def start_worker(**kwargs):
         started.append(kwargs)
-        return {"id": "pod-1", "costPerHr": 1.0}
+        return {"id": "pod-1", "cost": 1.0}
 
     monkeypatch.setattr(org_manager_module, "runpod_start_worker", start_worker)
     monkeypatch.setattr(org_manager_module, "runpod", Mock())
