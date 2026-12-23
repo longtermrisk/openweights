@@ -32,6 +32,7 @@ from openweights.secret_store import (
     MANAGED_SECRETS,
     SECRETS_STILL_PASSED_TO_WORKERS,
     ManagedSecretReader,
+    last_four,
     secret_store_from_env,
 )
 from openweights.cluster.costs import terminate_worker_pod, worker_cost_fields
@@ -93,8 +94,19 @@ class SecretsUnavailableError(RuntimeError):
 
 
 def fetch_runpod_account_id(runpod_client) -> str:
-    """The id of the RunPod account that the client's key belongs to."""
-    return run_rest_request("GET", "/v2/account", api_key=runpod_client.api_key)["id"]
+    """The id of the RunPod account that the client's key belongs to.
+
+    A restricted key may not read it. The end of the key stands in for the account
+    then: another key of the same account looks like another account, which leads to an
+    alert too many instead of a forgotten pod.
+    """
+    key = runpod_client.api_key
+    try:
+        return run_rest_request("GET", "/v2/account", api_key=key)["id"]
+    except runpod.error.QueryError as e:
+        if e.status_code != 403:
+            raise
+        return f"key-{last_four(key)}"
 
 
 def list_pods(runpod_client) -> List[dict]:
