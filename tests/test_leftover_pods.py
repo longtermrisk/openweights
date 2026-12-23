@@ -152,6 +152,17 @@ class Account(FakeRunpodClient):
         return [{"id": id, "name": name} for id, name in self.pods.items()]
 
 
+@pytest.fixture(autouse=True)
+def runpod_api(monkeypatch):
+    """The two RunPod calls that go past the client: the account's id and its pods."""
+    monkeypatch.setattr(
+        org_manager_module,
+        "fetch_runpod_account_id",
+        lambda client: "account-" + client.api_key[-4:],
+    )
+    monkeypatch.setattr(org_manager_module, "list_pods", lambda c: c.get_pods())
+
+
 def clean_up(monkeypatch, account, **worker):
     monkeypatch.setattr(org_manager_module, "runpod", account)
     supabase = FakeSupabase()
@@ -166,7 +177,7 @@ def clean_up(monkeypatch, account, **worker):
 
 def test_a_pod_in_another_account_is_not_marked_terminated(monkeypatch, caplog):
     manager, terminated = clean_up(
-        monkeypatch, Account({}), runpod_key_last_four="BBBB"
+        monkeypatch, Account({}), runpod_account_id="account-BBBB"
     )
     assert terminated == []
     assert "ALERT" in caplog.text and "pod-1" in caplog.text and "BBBB" in caplog.text
@@ -174,11 +185,9 @@ def test_a_pod_in_another_account_is_not_marked_terminated(monkeypatch, caplog):
     assert manager.unreachable_workers == {"worker-1"}
 
 
-@pytest.mark.parametrize("started_with", ["AAAA", None])
+@pytest.mark.parametrize("started_with", ["account-AAAA", None])
 def test_a_pod_missing_from_its_own_account_is_gone(monkeypatch, started_with):
-    _, terminated = clean_up(
-        monkeypatch, Account({}), runpod_key_last_four=started_with
-    )
+    _, terminated = clean_up(monkeypatch, Account({}), runpod_account_id=started_with)
     assert terminated == ["worker-1"]
 
 
@@ -217,7 +226,7 @@ def test_name_and_account_are_saved_before_the_pod_is_created(monkeypatch):
     assert row["pod_name"] == started[0]["name"] and row["pod_name"].endswith(
         "-ow-1day"
     )
-    assert row["runpod_key_last_four"] == "AAAA"
+    assert row["runpod_account_id"] == "account-AAAA"
 
 
 def test_a_pod_whose_id_cannot_be_saved_is_terminated_at_once(monkeypatch):
@@ -269,3 +278,66 @@ def test_a_database_without_the_new_columns_still_works(monkeypatch):
     manager.insert_worker({"id": "w1"}, "name-1")
     manager.insert_worker({"id": "w2"}, "name-2")
     assert inserted == [{"id": "w1"}, {"id": "w2"}]
+
+
+def test_a_second_pod_of_a_retried_request_is_terminated_too(monkeypatch):
+    account = Account({"pod-1": "org-1.5-ow-1day", "pod-2": "org-1.5-ow-1day"})
+    _, terminated = clean_up(monkeypatch, account, pod_name="org-1.5-ow-1day")
+    assert terminated == ["worker-1"] and account.terminated == ["pod-1", "pod-2"]
+
+
+def test_a_new_key_of_the_same_account_is_no_alert(monkeypatch, caplog):
+    monkeypatch.setattr(
+        org_manager_module, "fetch_runpod_account_id", lambda _client: "account-1"
+    )
+    _, terminated = clean_up(monkeypatch, Account({}), runpod_account_id="account-1")
+    assert terminated == ["worker-1"] and "ALERT" not in caplog.text
+
+
+def test_a_missing_pod_is_not_given_up_while_the_account_is_unknown(monkeypatch):
+    def down(_client):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(org_manager_module, "fetch_runpod_account_id", down)
+    _, terminated = clean_up(monkeypatch, Account({}), runpod_account_id="account-1")
+    assert terminated == []
+
+
+def test_an_unreachable_pod_alerts_once_and_is_retried(monkeypatch, caplog):
+    manager, _ = clean_up(monkeypatch, Account({}), runpod_account_id="account-BBBB")
+    row = worker_row("shutdown", **REQUESTED, runpod_account_id="account-BBBB")
+    assert manager.clean_up_workers([row]) == []
+    assert caplog.text.count("ALERT") == 1
+    assert manager.fetch_and_save_worker_logs.call_count == 1
+    # The organization's key is put back to the account the pod is in.
+    account = Account({"pod-1": "x"}, api_key=START_KEY)
+    monkeypatch.setattr(org_manager_module, "runpod", account)
+    assert manager.clean_up_workers([row]) == ["worker-1"]
+    assert account.terminated == ["pod-1"] and not manager.unreachable_workers
+
+
+def failing_start(monkeypatch, account):
+    """RunPod creates the pod, but every create request ends in an error."""
+
+    def start_worker(**kwargs):
+        account.pods["lost"] = kwargs["name"]
+        raise RuntimeError("timeout")
+
+    manager, supabase, _ = scaling_manager(monkeypatch, lambda _id: "token")
+    monkeypatch.setattr(org_manager_module, "runpod", account)
+    monkeypatch.setattr(org_manager_module, "runpod_start_worker", start_worker)
+    monkeypatch.setattr(org_manager_module, "list_pods", lambda c: c.get_pods())
+    manager.scale_workers([], [pending_job("job-1", "nielsrolf/ow-vllm:v0.16.0")])
+    return [u for u in supabase.updates if u[1] == {"status": "terminated"}]
+
+
+def test_a_pod_whose_creation_answer_was_lost_is_terminated(monkeypatch):
+    account = Account({"other": "someone-else"})
+    assert failing_start(monkeypatch, account)
+    assert account.terminated == ["lost"]
+
+
+def test_the_worker_stays_open_if_that_cannot_be_checked(monkeypatch):
+    account = Account({})
+    account.get_pods = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+    assert not failing_start(monkeypatch, account)

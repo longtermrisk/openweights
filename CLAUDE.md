@@ -100,7 +100,7 @@ OpenWeights follows a queue-based architecture with three main components:
 **Worker Provisioning:**
 - Determines GPU type based on job's `requires_vram_gb` and `allowed_hardware`
 - Supports multi-GPU configurations (1x, 2x, 4x, 8x GPUs)
-- Creates worker record in database with `status='starting'`, the pod's future name (`pod_name`) and the last four characters of the RunPod key (`runpod_key_last_four`)
+- Creates worker record in database with `status='starting'`, the pod's future name (`pod_name`) and the RunPod account (`runpod_account_id`)
 - Launches RunPod pod with appropriate Docker image and environment variables
 - Updates worker record with `pod_id` when pod is ready; if that cannot be saved, terminates the pod at once
 - A pod that is not found counts as terminated only if the current key is the one it was started with; otherwise the manager logs an `ALERT` and keeps the worker open
