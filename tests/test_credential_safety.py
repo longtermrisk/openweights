@@ -611,6 +611,7 @@ def scaling_manager(monkeypatch, create_worker_token):
 
     monkeypatch.setattr(org_manager_module, "runpod_start_worker", start_worker)
     monkeypatch.setattr(org_manager_module, "runpod", Mock())
+    monkeypatch.setattr(org_manager_module, "list_pods", lambda _client: [])
     return manager, supabase, started
 
 

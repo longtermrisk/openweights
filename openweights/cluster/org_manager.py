@@ -17,6 +17,7 @@ import requests
 import runpod
 from postgrest.exceptions import APIError
 from dotenv import load_dotenv
+from runpod.api.rest import run_rest_request
 
 from openweights.client import (
     _SUPABASE_ANON_KEY,
@@ -31,6 +32,7 @@ from openweights.secret_store import (
     MANAGED_SECRETS,
     SECRETS_STILL_PASSED_TO_WORKERS,
     ManagedSecretReader,
+    last_four,
     secret_store_from_env,
 )
 from openweights.cluster.costs import terminate_worker_pod, worker_cost_fields
@@ -85,6 +87,40 @@ _OFFICIAL_IMAGE_VERSION = re.compile(
 
 class WorkerTokenError(RuntimeError):
     """No token of its own could be created for a worker, so it must not be started."""
+
+
+class SecretsUnavailableError(RuntimeError):
+    """The organization's secrets could not be read, and never were by this process."""
+
+
+def fetch_runpod_account_id(runpod_client) -> str:
+    """The id of the RunPod account that the client's key belongs to.
+
+    A restricted key may not read it. The end of the key stands in for the account
+    then: another key of the same account looks like another account, which leads to an
+    alert too many instead of a forgotten pod.
+    """
+    key = runpod_client.api_key
+    try:
+        return run_rest_request("GET", "/v2/account", api_key=key)["id"]
+    except runpod.error.QueryError as e:
+        if e.status_code != 403:
+            raise
+        return f"key-{last_four(key)}"
+
+
+def list_pods(runpod_client) -> List[dict]:
+    """Every pod of the account. runpod.get_pods() returns the first page only."""
+    pods, params = [], {}
+    while True:
+        page = run_rest_request(
+            "GET", "/v2/pods", api_key=runpod_client.api_key, params=params
+        )
+        pods += page["pods"]
+        pagination = page.get("pagination") or {}
+        if not (pagination.get("hasNextPage") and pagination.get("nextCursor")):
+            return pods
+        params = {"cursor": pagination["nextCursor"]}
 
 
 def broker_url() -> str:
@@ -305,13 +341,43 @@ class OrganizationManager:
                 env["LITELLM_BASE_URL"] = broker + LITELLM_PREFIX
         return env
 
-    @supabase_retry()
+    # The result of the last successful read_secrets(), for get_secrets().
+    _last_secrets: Optional[Dict[str, str]] = None
+
     def get_secrets(self) -> Dict[str, str]:
-        """Get organization secrets from the database, with local environment overrides.
+        """The organization's secrets; if they cannot be read now, the last ones read.
+
+        Never the environment this process was started with in place of a failed read:
+        its RUNPOD_API_KEY can belong to another RunPod account than the saved one.
+        Pods started with it are not found in the right account afterwards, and so
+        are never terminated.
+        """
+        try:
+            secrets = self.read_secrets()
+        except Exception as e:
+            if self._last_secrets is None:
+                raise SecretsUnavailableError(
+                    f"Could not read the organization's secrets: {e}"
+                ) from e
+            logger.warning(
+                "Could not read the organization's secrets, keeping the last ones "
+                "read: %s",
+                e,
+            )
+            return dict(self._last_secrets)
+        self._last_secrets = dict(secrets)
+        return secrets
+
+    @supabase_retry()
+    def read_secrets(self) -> Dict[str, str]:
+        """Read organization secrets: local environment, overridden by saved values.
 
         When running a self-managed cluster, secrets from the local environment
-        are used as base values, and secrets from the database (if any) override them.
+        are used as base values, and saved secrets (if any) override them.
         This allows users to run their own cluster without submitting secrets to the service.
+
+        Errors are raised, not handled here: supabase_retry only sees raised ones, and
+        it is what renews the login (JWT) that expires every hour.
         """
         # Start with local environment variables
         secrets = {}
@@ -339,32 +405,21 @@ class OrganizationManager:
             if key in os.environ:
                 secrets[key] = os.environ[key]
 
-        # Try to get overrides from database (optional)
-        try:
-            result = (
-                self._ow._supabase.table("organization_secrets")
-                .select("name, value")
-                .eq("organization_id", self.org_id)
-                .execute()
-            )
-
-            # Override with database values if present
-            for secret in result.data:
-                secrets[secret["name"]] = secret["value"]
-        except Exception as e:
-            # If database query fails, just use environment variables
-            logger.warning(f"Could not fetch secrets from database: {e}")
-            logger.info("Using only local environment variables for secrets")
+        # Override with database values if present
+        result = (
+            self._ow._supabase.table("organization_secrets")
+            .select("name, value")
+            .eq("organization_id", self.org_id)
+            .execute()
+        )
+        for secret in result.data:
+            secrets[secret["name"]] = secret["value"]
 
         if self.managed_secrets is not None:
-            try:
-                # The store wins over a row left from before the secret moved there.
-                stored = self.managed_secrets.read(self._ow._supabase, self.org_id)
-                secrets.update(stored)
-                self.secrets_from_store = frozenset(stored)
-            except Exception as e:
-                # Keep running on the values this process was started with.
-                logger.warning(f"Could not read the secret store: {e}")
+            # The store wins over a row left from before the secret moved there.
+            stored = self.managed_secrets.read(self._ow._supabase, self.org_id)
+            secrets.update(stored)
+            self.secrets_from_store = frozenset(stored)
 
         return secrets
 
@@ -520,7 +575,10 @@ class OrganizationManager:
 
         # Save worker logs before termination. A worker that asked for termination
         # has usually uploaded its own log already.
-        if not (worker.get("termination_requested_at") and worker.get("logfile")):
+        # Not again for a pod that an earlier cycle could not reach.
+        if worker["id"] not in self.unreachable_workers and not (
+            worker.get("termination_requested_at") and worker.get("logfile")
+        ):
             self.fetch_and_save_worker_logs(worker)
 
         # 1) Find any runs currently 'in_progress' for this worker.
@@ -555,19 +613,184 @@ class OrganizationManager:
                 logger.error(f"Error reverting job {run['job_id']} to pending: {e}")
 
         # 3) If this worker has a RunPod pod, terminate it
-        if worker.get("pod_id"):
-            try:
-                logger.info(f"Terminating pod {worker['pod_id']}")
-                terminate_worker_pod(worker["pod_id"], runpod)
-            except Exception as e:
-                logger.error(f"Failed to terminate pod {worker['pod_id']}: {e}")
-                return False  # Keep accruing cost and retry termination next cycle.
+        try:
+            if not self.terminate_pods_of(worker):
+                return False
+        except Exception as e:
+            logger.error(f"Failed to terminate the pod of worker {worker['id']}: {e}")
+            return False  # Keep accruing cost and retry termination next cycle.
 
         # 4) Finally, mark the worker as 'terminated' in the DB
         self._ow._supabase.table("worker").update({"status": "terminated"}).eq(
             "id", worker["id"]
         ).execute()
         return True
+
+    # The account id of every RunPod key used so far.
+    _account_ids: Dict[str, str] = {}
+
+    def current_runpod_account(self) -> Optional[str]:
+        """The id of the RunPod account in use, or None if it cannot be read.
+
+        The account, not the key: a key may be replaced by another one of the same
+        account, and the pods are still found then.
+        """
+        key = getattr(runpod, "api_key", None)
+        if not isinstance(key, str):
+            return None
+        if key not in self._account_ids:
+            try:
+                account = fetch_runpod_account_id(runpod)
+            except Exception as e:
+                logger.warning("Could not read the id of the RunPod account: %s", e)
+                return None
+            self._account_ids = {**self._account_ids, key: account}
+        return self._account_ids[key]
+
+    # Workers whose pod is in a RunPod account the current key does not reach. They do
+    # not count against MAX_WORKERS, which would block the organization's jobs.
+    unreachable_workers = frozenset()
+
+    def pods_named(self, pod_name: str) -> List[str]:
+        """Ids of the account's pods with exactly this name.
+
+        A pod's name is unique to its worker and saved before the pod is created. Only
+        an exact match counts: the account is shared with other organizations.
+        """
+        pods = list_pods(runpod)
+        if pods and not any(pod.get("name") for pod in pods):
+            raise RuntimeError("RunPod listed the pods without their names")
+        return [pod["id"] for pod in pods if pod.get("name") == pod_name]
+
+    def terminate_pods_of(self, worker) -> bool:
+        """Terminate the worker's pods. False if one must be somewhere we cannot see.
+
+        Pods are looked up by name as well as by the saved id: the id may never have
+        been saved, and a retried create request can leave a second pod behind.
+
+        "Not found" only means that the pod is gone if we look in the account it was
+        started in. In another account it keeps running and billing, so the worker is
+        not marked terminated then, and is retried with every cycle.
+        """
+        pod_id, pod_name = worker.get("pod_id"), worker.get("pod_name")
+        if not pod_id and not pod_name:
+            logger.warning(
+                "Worker %s has neither a pod id nor a pod name; if a pod was started "
+                "for it, it has to be found and terminated by hand",
+                worker["id"],
+            )
+            return True
+
+        found = False
+        if pod_id:
+            logger.info(f"Terminating pod {pod_id}")
+            found = terminate_worker_pod(pod_id, runpod)
+        if pod_name:
+            for other in self.pods_named(pod_name):
+                if other != pod_id:
+                    logger.warning(
+                        "Terminating pod %s of worker %s, found by its name",
+                        other,
+                        worker["id"],
+                    )
+                    found = terminate_worker_pod(other, runpod) or found
+        if found:
+            self.unreachable_workers = self.unreachable_workers - {worker["id"]}
+            return True
+
+        started_in = worker.get("runpod_account_id")
+        current = self.current_runpod_account()
+        if started_in and not current:
+            raise RuntimeError(
+                f"Pod {pod_id or pod_name} is not found, and the RunPod account in use "
+                "cannot be compared with the one it was started in"
+            )
+        if started_in and started_in != current:
+            if worker["id"] not in self.unreachable_workers:  # once, not every cycle
+                logger.error(
+                    "ALERT: pod %s of worker %s was started in the RunPod account %s "
+                    "and is not found in the current one, %s. It may still be running "
+                    "and billing there. Terminate it there, then set the worker's "
+                    "status to 'terminated'.",
+                    pod_id or pod_name,
+                    worker["id"],
+                    started_in,
+                    current,
+                )
+            self.unreachable_workers = self.unreachable_workers | {worker["id"]}
+            return False
+        self.unreachable_workers = self.unreachable_workers - {worker["id"]}
+        logger.info(
+            "Pod %s of worker %s was not found; it is already gone",
+            pod_id or pod_name,
+            worker["id"],
+        )
+        return True
+
+    # False once the database turned out not to have the columns of
+    # supabase/migrations/20261222000000_worker_pod_identity.sql.
+    pod_identity_columns = True
+
+    def insert_worker(self, row, pod_name: str) -> None:
+        """Insert a worker row that says which pod it is about to get, and where.
+
+        This is saved before the pod is created, so that the pod can be found and
+        terminated even if its id is never saved.
+        """
+        table = self._ow._supabase.table("worker")
+        if self.pod_identity_columns:
+            identity = {
+                "pod_name": pod_name,
+                "runpod_account_id": self.current_runpod_account(),
+            }
+            try:
+                table.insert({**row, **identity}).execute()
+                return
+            except APIError as error:
+                # PGRST204: column not in PostgREST's schema cache; 42703: undefined.
+                if error.code not in ("PGRST204", "42703"):
+                    raise
+            self.pod_identity_columns = False
+            logger.warning(
+                "The worker table has no pod_name and runpod_account_id; apply "
+                "supabase/migrations/20261222000000_worker_pod_identity.sql. Until "
+                "then a pod whose id is not saved cannot be found again."
+            )
+        self._ow._supabase.table("worker").insert(row).execute()
+
+    @supabase_retry()
+    def save_worker_pod(self, worker_id: str, fields) -> None:
+        """Save a new pod's id and price on its worker's row."""
+        self._ow._supabase.table("worker").update(fields).eq("id", worker_id).execute()
+
+    @supabase_retry()
+    def close_worker_without_pod(self, worker_id: str, pod_name: Optional[str]) -> None:
+        """Mark a worker terminated for which no pod could be started.
+
+        RunPod may have created the pod although the request failed (a timeout, a lost
+        answer), so a pod named ``pod_name`` is terminated first. If that cannot
+        be checked now, the worker stays open: it never pings, so clean_up_workers
+        tries again after STARTUP_THRESHOLD.
+        """
+        try:
+            for pod_id in self.pods_named(pod_name) if pod_name else []:
+                logger.warning(
+                    "Terminating pod %s of worker %s: it was created although RunPod "
+                    "answered with an error",
+                    pod_id,
+                    worker_id,
+                )
+                terminate_worker_pod(pod_id, runpod)
+        except Exception as e:
+            logger.error(
+                "Could not check whether worker %s has a pod, trying again later: %s",
+                worker_id,
+                e,
+            )
+            return
+        self._ow._supabase.table("worker").update({"status": "terminated"}).eq(
+            "id", worker_id
+        ).execute()
 
     @supabase_retry()
     def clean_up_workers(self, workers):
@@ -839,6 +1062,7 @@ class OrganizationManager:
                                 continue
 
                             worker_id = f"{self.org_id}-{uuid.uuid4().hex[:8]}"
+                            pod_name = f"{self._ow.org_name}-{time.time()}-ow-1day"
                             worker_created = False
                             worker_token = None
                             pod = None
@@ -874,9 +1098,7 @@ class OrganizationManager:
                                 )
 
                                 if not worker_created:
-                                    self._ow._supabase.table("worker").insert(
-                                        worker_insert_data
-                                    ).execute()
+                                    self.insert_worker(worker_insert_data, pod_name)
                                     worker_created = True
                                 else:
                                     self._ow._supabase.table("worker").update(
@@ -909,15 +1131,13 @@ class OrganizationManager:
                                         worker_id=worker_id,
                                         image=docker_image,
                                         env=self.worker_env_for(worker_token),
-                                        name=f"{self._ow.org_name}-{time.time()}-ow-1day",
+                                        name=pod_name,
                                         runpod_client=runpod,
                                     )
                                     if pod.get("cost") is None:
                                         try:
                                             details = runpod.get_pod(pod["id"])
-                                            pod["cost"] = (details or {}).get(
-                                                "cost"
-                                            )
+                                            pod["cost"] = (details or {}).get("cost")
                                         except Exception as price_error:
                                             logger.warning(
                                                 "Pod price unavailable; using hardware estimate: %s",
@@ -925,11 +1145,38 @@ class OrganizationManager:
                                             )
                                     self.hardware_registry.record_success(hardware_type)
                                     self.credit_monitor.record_success()
-                                    self._ow._supabase.table("worker").update(
-                                        worker_cost_fields(
-                                            pod, gpu, count, billing_started_at
+                                    try:
+                                        self.save_worker_pod(
+                                            worker_id,
+                                            worker_cost_fields(
+                                                pod, gpu, count, billing_started_at
+                                            ),
                                         )
-                                    ).eq("id", worker_id).execute()
+                                    except Exception as save_error:
+                                        # Not a failure of this hardware type, and
+                                        # trying the next one would start a second
+                                        # pod. A pod whose id is not saved is hard to
+                                        # terminate later, so do it now.
+                                        last_error = save_error
+                                        logger.error(
+                                            "Could not save pod %s of worker %s, "
+                                            "terminating it: %s",
+                                            pod["id"],
+                                            worker_id,
+                                            save_error,
+                                        )
+                                        try:
+                                            terminate_worker_pod(pod["id"], runpod)
+                                            pod = None
+                                        except Exception as e:
+                                            # The worker row stays open, so that the
+                                            # pod is found by name once the worker
+                                            # stops pinging or asks for termination.
+                                            logger.error(
+                                                "Could not terminate pod %s either: %s",
+                                                pod["id"],
+                                                e,
+                                            )
                                     break
                                 except Exception as e:
                                     last_error = e
@@ -986,9 +1233,11 @@ class OrganizationManager:
                                         )
 
                             if pod is None and worker_created:
-                                self._ow._supabase.table("worker").update(
-                                    {"status": "terminated"}
-                                ).eq("id", worker_id).execute()
+                                self.close_worker_without_pod(
+                                    worker_id,
+                                    # Without a create request there is no pod.
+                                    pod_name if last_error is not None else None,
+                                )
                                 if last_error is not None:
                                     logger.error(
                                         "Exhausted hardware candidates for image %s, VRAM %s: %s",
@@ -1049,7 +1298,12 @@ class OrganizationManager:
         global MAX_WORKERS
 
         while not self.shutdown_flag:
-            worker_env = self.worker_env
+            try:
+                worker_env = self.worker_env
+            except SecretsUnavailableError as e:
+                logger.error("%s. Doing nothing until they can be read.", e)
+                time.sleep(POLL_INTERVAL)
+                continue
             MAX_WORKERS = int(worker_env.get("MAX_WORKERS", MAX_WORKERS))
             runpod.api_key = worker_env["RUNPOD_API_KEY"]
             # try:
@@ -1075,7 +1329,14 @@ class OrganizationManager:
             )
             # Scale workers if needed
             if pending_jobs:
-                self.scale_workers(running_workers, pending_jobs)
+                self.scale_workers(
+                    [
+                        w
+                        for w in running_workers
+                        if w["id"] not in self.unreachable_workers
+                    ],
+                    pending_jobs,
+                )
 
             # Terminate workers that asked for it or stopped pinging
             terminated = self.clean_up_workers(running_workers)

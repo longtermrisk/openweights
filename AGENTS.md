@@ -3,7 +3,7 @@
 ## CRITICAL Safety Rules
 
 ### RunPod API Key Scope
-The RUNPOD_API_KEY in `.env.worker` has access to ALL RunPod pods across the ENTIRE account, not just the test organization's pods. **NEVER** call `runpod.get_pods()` and terminate all returned pods — this will kill other users' workloads. Always terminate pods by specific pod_id only, obtained from the worker database record for the target organization.
+The RUNPOD_API_KEY in `.env.worker` has access to ALL RunPod pods across the ENTIRE account, not just the test organization's pods. **NEVER** call `runpod.get_pods()` and terminate all returned pods — this will kill other users' workloads. Always terminate pods by specific pod_id only, obtained from the worker database record for the target organization. One exception, in `OrganizationManager.terminate_pods_of`: if a worker's `pod_id` was never saved, the pod whose name exactly equals that worker's `pod_name` (unique, saved before the pod is created).
 
 ## Overview
 
@@ -100,9 +100,10 @@ OpenWeights follows a queue-based architecture with three main components:
 **Worker Provisioning:**
 - Determines GPU type based on job's `requires_vram_gb` and `allowed_hardware`
 - Supports multi-GPU configurations (1x, 2x, 4x, 8x GPUs)
-- Creates worker record in database with `status='starting'`
+- Creates worker record in database with `status='starting'`, the pod's future name (`pod_name`) and the RunPod account (`runpod_account_id`)
 - Launches RunPod pod with appropriate Docker image and environment variables
-- Updates worker record with `pod_id` when pod is ready
+- Updates worker record with `pod_id` when pod is ready; if that cannot be saved, terminates the pod at once
+- A pod that is not found counts as terminated only if the current key is the one it was started with; otherwise the manager logs an `ALERT` and keeps the worker open
 
 ### 3. Workers
 
@@ -200,7 +201,8 @@ only name, last four characters and update time in `organization_secret_metadata
 for organizations that run their own cluster (`OW_MANAGED` not true: that cluster cannot read our store),
 they are rows of `organization_secrets` too. The supervisor (service role) and each org manager (the
 organization's API key) read the table, then overlay the store (`ManagedSecretReader`, which asks the
-store only when `updated_at` changed). `OrganizationManager.worker_env_for` decides what a pod gets:
+store only when `updated_at` changed). If that fails, the manager keeps the last secrets it read, or
+waits if there are none: never its own environment, whose RunPod key can belong to another account. `OrganizationManager.worker_env_for` decides what a pod gets:
 all environment variables, of the secrets only `SECRETS_STILL_PASSED_TO_WORKERS`, and as
 `OPENWEIGHTS_API_KEY` a token of the worker's own. The environment does not depend on the image, which
 the job's author chooses, and never holds `RUNPOD_API_KEY` or the organization's `OPENWEIGHTS_API_KEY`

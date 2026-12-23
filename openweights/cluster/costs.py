@@ -24,15 +24,18 @@ def worker_cost_fields(pod, gpu, count, started_at):
     }
 
 
-def terminate_worker_pod(pod_id, runpod_client):
-    """Confirm termination even when a worker already deleted its own pod.
+def terminate_worker_pod(pod_id, runpod_client) -> bool:
+    """Terminate a pod. Returns False if the account of the current key has no such pod.
 
     RunPod may reject repeat termination with Unauthorized. A successful lookup
-    returning None confirms absence; lookup failures or a surviving pod must keep
-    accounting open so the manager can retry.
+    returning None confirms absence from this account, which is not proof that the pod
+    is gone: it may be in another account. Lookup failures or a surviving pod raise, and
+    must keep accounting open so the manager can retry.
     """
     try:
         runpod_client.terminate_pod(pod_id)
     except Exception:
         if runpod_client.get_pod(pod_id) is not None:
             raise
+        return False
+    return True
